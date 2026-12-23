@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UJSCOURSE · 江苏大学自动评教
 // @namespace    https://github.com/zhengge6/UJSCOURSE
-// @version      3.3.4
+// @version      3.3.5
 // @author       Zheng
 // @description  江苏大学 MyCOS 评教助手：自动填写、提交与下一课程；好评混搭；可靠跨标签波次并发（防重入/防重复计数）。
 // @license      All Rights Reserved
@@ -22,7 +22,7 @@
 (function ($) {
   'use strict';
 
-  const VERSION = '3.3.4';
+  const VERSION = '3.3.5';
   const PANEL_ID = 'ujs-auto-review-panel';
 
   // Tab-local state
@@ -338,6 +338,10 @@
       const domIdx = useStrong ? pos.strong : pos.good;
       const $target = $options.eq(domIdx);
       if (clickControlOnce($target, 'input.ant-radio-input, input[type="radio"]')) {
+        const input = $target.find('input.ant-radio-input, input[type="radio"]')[0];
+        if (input && !input.checked && !input.disabled) {
+          input.click();
+        }
         clicked++;
         log(`[单选] #${qi + 1} → ${texts[domIdx]}`);
       }
@@ -389,16 +393,25 @@
       return text && !/进行中|已结束|未完成|已完成|全部/.test(text);
     });
 
-  const waitForTabPaneReady = async ($tab, token = null) => {
+  const waitForTabPaneReady = async ($tab, expectedIndex = -1, token = null) => {
     const controlsId = $tab.attr('aria-controls');
     const ready = await waitFor(() => {
       const isSelected =
         $tab.attr('aria-selected') === 'true' || $tab.hasClass('ant-tabs-tab-active');
       if (!isSelected) return false;
-      const $pane = controlsId
+      let $pane = controlsId
         ? $(`#${CSS.escape(controlsId)}`)
         : $('.ant-tabs-tabpane-active').first();
       if (!$pane.length) return false;
+      if (!controlsId && expectedIndex >= 0) {
+        const $allPanes = $('.ant-tabs-tabpane');
+        if ($allPanes.length > expectedIndex && !$allPanes.eq(expectedIndex).hasClass('ant-tabs-tabpane-active')) {
+          return false;
+        }
+        if ($allPanes.length > expectedIndex) {
+          $pane = $allPanes.eq(expectedIndex);
+        }
+      }
       if (
         $pane.find('.ant-radio-group, .ant-checkbox-group, textarea').length > 0 ||
         isSubmittedIn($pane) ||
@@ -480,14 +493,14 @@
       return { tabCount: 1, filledCount, submittedCount, alreadyCount };
     }
 
-    // 多教师：逐个切换并等待对应 pane 就绪
-    const panesNeedingSubmit = [];
+    // 多教师单遍处理：切到某教师 Tab → 填完 → 若该 Tab 自带「提交」则立刻提交，
+    // 防止 MyCOS 4.9.0 切 Tab 时卸载未提交表单导致状态丢失（出现「题目为必答题」）
     for (let i = 0; i < $tabs.length; i++) {
       if (token !== null) assertActive(token);
       const $tab = teacherTabs().eq(i);
       const label = ($tab.text() || '').trim();
       $tab.trigger('click');
-      const $pane = await waitForTabPaneReady($tab, token);
+      const $pane = await waitForTabPaneReady($tab, i, token);
       log(`教师 Tab (${i + 1}/${$tabs.length}): ${label}`);
 
       if (isSubmittedIn($pane)) {
@@ -497,31 +510,37 @@
       }
       fillCurrentForm($pane);
       filledCount++;
-      if (shouldSubmit) {
-        // 如果每个教师 Tab 内各自有提交按钮，立即提交；否则记录最后统一提交
-        if (findSubmitButtonIn($pane).length > 0) {
-          panesNeedingSubmit.push({ index: i, label });
+
+      // 校验单选是否都已选中（应对偶发 React 丢失点击）
+      const missingGroups = $pane.find('.ant-radio-group').filter((_, g) => {
+        return $(g).find('input[type="radio"]:checked').length === 0;
+      });
+      if (missingGroups.length > 0) {
+        log(`发现 ${missingGroups.length} 题未选中，重试填充一次`);
+        missingGroups.each((_, g) => {
+          const $opts = $(g).find('.ant-radio-wrapper');
+          const texts = $opts.map((__, el) => $(el).text().trim()).get();
+          const pos = rankOptions(texts);
+          clickControlOnce($opts.eq(pos.good), 'input.ant-radio-input, input[type="radio"]');
+        });
+      }
+
+      if (shouldSubmit && findSubmitButtonIn($pane).length > 0) {
+        const res = await submitPane($pane, token);
+        if (res === 'submitted') {
+          submittedCount++;
+          log(`教师 Tab 提交成功: ${label}`);
+        } else {
+          alreadyCount++;
         }
+        await sleep(300);
       }
     }
 
-    if (shouldSubmit) {
-      if (panesNeedingSubmit.length > 0) {
-        for (const item of panesNeedingSubmit) {
-          if (token !== null) assertActive(token);
-          const $tab = teacherTabs().eq(item.index);
-          $tab.trigger('click');
-          const $pane = await waitForTabPaneReady($tab, token);
-          if (isSubmittedIn($pane)) {
-            alreadyCount++;
-            continue;
-          }
-          const res = await submitPane($pane, token);
-          if (res === 'submitted') submittedCount++;
-          else alreadyCount++;
-        }
-      } else if (filledCount > 0) {
-        // 统一提交按钮在 tabpane 外部
+    // 兜底：若提交按钮不在 tabpane 内部（单一整课提交按钮的旧模板）
+    if (shouldSubmit && filledCount > 0 && submittedCount === 0) {
+      const $outer = findSubmitButtonIn($('main'));
+      if ($outer.length > 0) {
         const res = await submitPane(getActivePane(), token);
         if (res === 'submitted') submittedCount++;
         else alreadyCount++;
