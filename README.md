@@ -8,7 +8,7 @@
 
 Desktop Tampermonkey / ScriptCat · full-auto next course · multi-teacher tabs · positive-only mix
 
-[![Version](https://img.shields.io/badge/version-3.3.3-0ea5e9?style=flat-square)](./auto.user.js)
+[![Version](https://img.shields.io/badge/version-3.3.4-0ea5e9?style=flat-square)](./auto.user.js)
 [![Platform](https://img.shields.io/badge/platform-Desktop%20only-111827?style=flat-square)](#access--entry)
 [![Target](https://img.shields.io/badge/target-MyCOS%204.5.x-8b5cf6?style=flat-square)](https://ujs.mycospxk.com/)
 [![GitHub stars](https://img.shields.io/github/stars/zhengge6/UJSCOURSE?style=flat-square)](https://github.com/zhengge6/UJSCOURSE/stargazers)
@@ -33,7 +33,7 @@ Search-friendly names: `UJSCOURSE`, `Jiangsu University auto evaluation`, `UJS M
 | University | Jiangsu University (UJS) |
 | Platform | MyCOS · `ujs.mycospxk.com` · portal app「教学质量管理平台」 |
 | Deliverable | Readable userscript [`auto.user.js`](./auto.user.js) (ScriptCat-friendly) |
-| Version | **v3.3.3** |
+| Version | **v3.3.4** |
 | Repo | https://github.com/zhengge6/UJSCOURSE |
 
 > Not affiliated with, endorsed by, or sponsored by Jiangsu University or MyCOS / 麦可思.
@@ -156,7 +156,7 @@ UJSCOURSE/
 ├── LICENSE
 ├── logo.png
 ├── auto.src.js             # editable source
-├── auto.user.js            # release / ScriptCat install (v3.3.3)
+├── auto.user.js            # release / ScriptCat install (v3.3.4)
 ├── tools/sync-release.mjs
 └── server/                 # legacy activation service; the script no longer calls it
 ```
@@ -165,6 +165,7 @@ UJSCOURSE/
 
 | Version | Notes |
 |---|---|
+| **3.3.4** | Fixed multi-tab concurrency re-entry, rolling wave queue, URL dedupe, teacher tab switch race, checkbox double-toggle, and MyCOS 4.9.0 support |
 | **3.3.3** | Removed the consent popup and trial activation; usable immediately |
 | **3.3.2** | Smoother activation flow and docs |
 | **3.3.1** | Activate in a web page |

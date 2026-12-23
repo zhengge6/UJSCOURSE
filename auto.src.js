@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         UJSCOURSE · 江苏大学自动评教
 // @namespace    https://github.com/zhengge6/UJSCOURSE
-// @version      3.3.3
+// @version      3.3.4
 // @author       Zheng
-// @description  江苏大学 MyCOS 评教助手：自动填写、提交与下一课程；好评混搭；可选多标签并发。
+// @description  江苏大学 MyCOS 评教助手：自动填写、提交与下一课程；好评混搭；可靠跨标签波次并发（防重入/防重复计数）。
 // @license      All Rights Reserved
 // @icon         https://ts3.tc.mm.bing.net/th/id/ODF.OBdTb_bnewqEd7HjDCi4mg?w=32&h=32&qlt=90&pcl=fffffa&o=6&pid=1.2
 // @match        *://*.edu.cn/*
@@ -22,18 +22,22 @@
 (function ($) {
   'use strict';
 
-  const STORAGE_KEY = 'ujs_auto_review_state_v33';
+  const VERSION = '3.3.4';
   const PANEL_ID = 'ujs-auto-review-panel';
-  const LS_DONE = 'ujs_ar_done_v32';
+
+  // Tab-local state
+  const STORAGE_KEY = 'ujs_auto_review_state_v34';
+  // Cross-tab shared state
+  const LS_DONE = 'ujs_ar_done_v32'; // 保留旧 key，延续累计门数
+  const LS_DONE_URLS = 'ujs_ar_done_urls_v34';
+  const LS_CONC = 'ujs_ar_conc_v34';
+  const LS_STOP = 'ujs_ar_stop_v34';
+  const LS_QUEUE = 'ujs_ar_queue_v34';
 
   const config = {
-    // 语义档位只允许 0/1：最正面 / 次正面。禁止一般及差评
-    radio: [0, 1],
-    // 最正面占比（其余用次正面）。不能为 1，否则易被拒（全满分）
+    // 语义档位只允许最正面 / 次正面，禁止一般及差评
     strongRatio: 0.35,
-    // 单卷内最正面题数上限比例
     strongMaxRatio: 0.5,
-    // 至少保留几道次正面
     minGoodCount: 1,
     checkbox: true,
     comments: [
@@ -43,15 +47,15 @@
       '内容易懂，互动较好，总体满意。',
       '授课条理清晰，学习收获明显。'
     ],
-    reviewHref: 'answer',
-    delayTab: 400,
-    delayAfterFill: 500,
-    delayAfterSubmit: 1800,
-    delayNav: 1200,
-    // 多标签并发数（1=单页串行全自动；>1 时在课程列表页拆分到多个标签）
+    delayTabSettle: 200,
+    delayAfterFill: 450,
+    delayAfterSubmit: 1400,
+    delayNav: 1000,
+    delayCollectBack: 500,
     concurrency: 2,
+    workerPollMs: 1200,
+    workerTimeoutMs: 90000,
     buttonClass: '--lcandy2-mycos-auto-review',
-    reviewSubmitElement: '.ant-btn.ant-btn-primary:not(.--lcandy2-mycos-auto-review)',
     reviewModalElement: 'div.ant-modal-body',
     buttonParents: [
       'div[class*="submitContext"]',
@@ -64,35 +68,108 @@
     ]
   };
 
+  // In-memory single-flight guards (prevent SPA re-entrancy inside the same tab)
+  let runToken = 0;
+  let activeLoop = false;
+  let isCollecting = false;
+  let routeTimer = null;
+  let observerTimer = null;
+  const handledWorkerKeys = new Set();
+
+  class StopError extends Error {
+    constructor(msg = '已停止') {
+      super(msg);
+      this.name = 'StopError';
+    }
+  }
+
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const log = (...args) => console.log('[UJS Auto Review]', ...args);
+  const warn = (...args) => console.warn('[UJS Auto Review]', ...args);
   const getRnd = (min, max) => Math.floor(Math.random() * (max + 1 - min)) + min;
 
-  const loadState = () => {
+  // --- Storage helpers ---
+  const readJSON = (store, key, fallback) => {
     try {
-      return JSON.parse(sessionStorage.getItem(STORAGE_KEY) || '{}');
+      const raw = store.getItem(key);
+      return raw ? JSON.parse(raw) : fallback;
     } catch (e) {
-      return {};
+      return fallback;
     }
   };
+  const writeJSON = (store, key, val) => {
+    try {
+      store.setItem(key, JSON.stringify(val));
+    } catch (e) {
+      warn('存储写入失败:', key, e);
+    }
+  };
+
+  const loadState = () => readJSON(sessionStorage, STORAGE_KEY, {});
   const saveState = (patch) => {
     const next = Object.assign(loadState(), patch, { updatedAt: Date.now() });
-    sessionStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+    writeJSON(sessionStorage, STORAGE_KEY, next);
     return next;
   };
-  const clearState = () => sessionStorage.removeItem(STORAGE_KEY);
+
+  const isGlobalStopped = () => localStorage.getItem(LS_STOP) === '1';
+  const setGlobalStopped = (stopped) => {
+    if (stopped) localStorage.setItem(LS_STOP, '1');
+    else localStorage.removeItem(LS_STOP);
+  };
+
+  const assertActive = (token) => {
+    if (token !== runToken || isGlobalStopped() || loadState().stop) {
+      throw new StopError('任务已停止');
+    }
+  };
+
+  const getSavedConcurrency = () => {
+    const raw = Number(localStorage.getItem(LS_CONC) || config.concurrency);
+    return Math.min(5, Math.max(1, Number.isFinite(raw) ? raw : config.concurrency));
+  };
+  const setSavedConcurrency = (v) => {
+    const c = Math.min(5, Math.max(1, Number(v) || 1));
+    config.concurrency = c;
+    localStorage.setItem(LS_CONC, String(c));
+    saveState({ concurrency: c });
+    return c;
+  };
 
   const getDoneCount = () => Number(localStorage.getItem(LS_DONE) || 0) || 0;
-  const bumpDoneCount = () => {
-    const n = getDoneCount() + 1;
-    localStorage.setItem(LS_DONE, String(n));
-    return n;
+  const getDoneUrls = () => {
+    const arr = readJSON(localStorage, LS_DONE_URLS, []);
+    return Array.isArray(arr) ? arr : [];
   };
-  const markAllDone = () => {
-    setStatus('全部问卷已处理完，感谢使用');
-    saveState({ running: false });
+  const markUrlDoneOnce = (canonicalUrl) => {
+    const urls = getDoneUrls();
+    if (urls.includes(canonicalUrl)) {
+      return { bumped: false, total: getDoneCount() };
+    }
+    urls.push(canonicalUrl);
+    // 最多保留最近 500 条去重记录
+    if (urls.length > 500) urls.splice(0, urls.length - 500);
+    writeJSON(localStorage, LS_DONE_URLS, urls);
+    const total = getDoneCount() + 1;
+    localStorage.setItem(LS_DONE, String(total));
+    return { bumped: true, total };
   };
 
+  const loadQueue = () => readJSON(localStorage, LS_QUEUE, null);
+  const saveQueue = (q) => {
+    if (!q) localStorage.removeItem(LS_QUEUE);
+    else writeJSON(localStorage, LS_QUEUE, Object.assign({}, q, { updatedAt: Date.now() }));
+  };
+  const updateQueueItem = (runId, url, status, extra = {}) => {
+    const q = loadQueue();
+    if (!q || (runId && q.runId !== runId)) return null;
+    q.items = q.items || {};
+    q.items[url] = Object.assign({}, q.items[url], { status, updatedAt: Date.now() }, extra);
+    saveQueue(q);
+    return q;
+  };
+
+  // --- URL helpers ---
   const pageKind = (href = location.href) => {
     if (/#\/my-task\/answer\//.test(href)) return 'answer';
     if (/#\/my-task\/details\//.test(href)) return 'details';
@@ -100,6 +177,64 @@
     return 'other';
   };
 
+  const getHashQueryParam = (name, href = location.href) => {
+    const hashIdx = href.indexOf('#');
+    if (hashIdx < 0) return null;
+    const hash = href.slice(hashIdx);
+    const qIdx = hash.indexOf('?');
+    if (qIdx < 0) return null;
+    const params = new URLSearchParams(hash.slice(qIdx + 1));
+    return params.get(name);
+  };
+
+  const stripControlParams = (href) => {
+    const hashIdx = href.indexOf('#');
+    if (hashIdx < 0) return href;
+    const base = href.slice(0, hashIdx);
+    const hash = href.slice(hashIdx);
+    const qIdx = hash.indexOf('?');
+    if (qIdx < 0) return base + hash;
+    const hashPath = hash.slice(0, qIdx);
+    const params = new URLSearchParams(hash.slice(qIdx + 1));
+    params.delete('ujs_auto');
+    params.delete('ujs_run');
+    const qs = params.toString();
+    return base + hashPath + (qs ? `?${qs}` : '');
+  };
+
+  const appendHashParams = (href, kv) => {
+    const clean = stripControlParams(href);
+    const hashIdx = clean.indexOf('#');
+    if (hashIdx < 0) return clean;
+    const base = clean.slice(0, hashIdx);
+    const hash = clean.slice(hashIdx);
+    const qIdx = hash.indexOf('?');
+    const hashPath = qIdx >= 0 ? hash.slice(0, qIdx) : hash;
+    const params = new URLSearchParams(qIdx >= 0 ? hash.slice(qIdx + 1) : '');
+    Object.keys(kv).forEach((k) => params.set(k, kv[k]));
+    return `${base}${hashPath}?${params.toString()}`;
+  };
+
+  // --- UI status ---
+  const setStatus = (text) => {
+    const $s = $(`#${PANEL_ID} .ujs-status`);
+    if ($s.length && $s.text() !== text) $s.text(text);
+    saveState({ statusText: text });
+    log(text);
+  };
+
+  const waitFor = async (fn, timeout = 15000, step = 250, token = null) => {
+    const start = Date.now();
+    while (Date.now() - start < timeout) {
+      if (token !== null) assertActive(token);
+      const v = fn();
+      if (v) return v;
+      await sleep(step);
+    }
+    return null;
+  };
+
+  // --- Form helpers ---
   const fillInput = (element, value) => {
     const proto = element.tagName === 'TEXTAREA'
       ? window.HTMLTextAreaElement.prototype
@@ -138,9 +273,46 @@
     return positions;
   };
 
-  /** 好好评混搭：只要好评，不全满分，无差评 */
-  const seleRadio = () => {
-    const $groups = $('.ant-radio-group');
+  const getActivePane = () => {
+    const $active = $('.ant-tabs-tabpane-active');
+    if ($active.length) return $active.first();
+    const $form = $('main form');
+    if ($form.length) return $form.first();
+    return $('main').first().length ? $('main').first() : $('body');
+  };
+
+  const clickControlOnce = ($wrapper, inputSelector) => {
+    const input = $wrapper.find(inputSelector)[0];
+    if (input) {
+      if (input.disabled) return false;
+      input.click();
+      return true;
+    }
+    $wrapper.trigger('click');
+    return true;
+  };
+
+  const isSubmittedIn = ($scope) => {
+    const $btns = $scope.find('button');
+    return $btns.toArray().some((el) => {
+      const t = ($(el).text() || '').replace(/\s+/g, '');
+      return t === '已提交';
+    });
+  };
+
+  const findSubmitButtonIn = ($scope) => {
+    const $btns = $scope.find('button.ant-btn-primary, button');
+    return $btns
+      .filter((_, el) => !$(el).hasClass(config.buttonClass))
+      .filter((_, el) => {
+        const t = ($(el).text() || '').replace(/\s+/g, '');
+        return (t === '提交' || t === '确认提交' || t === '提交评价') && !el.disabled;
+      });
+  };
+
+  /** 好评混搭：只要好评，不全满分，无差评 */
+  const seleRadio = ($scope) => {
+    const $groups = $scope.find('.ant-radio-group');
     const total = $groups.length;
     if (!total) return false;
 
@@ -151,12 +323,12 @@
       strongBudget = Math.max(0, total - config.minGoodCount);
     }
 
-    // 随机挑 strongBudget 道题给最正面
     const strongSlots = new Set();
     while (strongSlots.size < strongBudget) {
       strongSlots.add(getRnd(0, total - 1));
     }
 
+    let clicked = 0;
     $groups.each((qi, group) => {
       const $options = $(group).find('.ant-radio-wrapper');
       if (!$options.length) return;
@@ -165,36 +337,39 @@
       const useStrong = strongSlots.has(qi);
       const domIdx = useStrong ? pos.strong : pos.good;
       const $target = $options.eq(domIdx);
-      const input = $target.find('input.ant-radio-input, input[type="radio"]')[0];
-      if (input) input.click();
-      $target.trigger('click');
-      log(`[单选] #${qi + 1} → ${texts[domIdx]}`);
+      if (clickControlOnce($target, 'input.ant-radio-input, input[type="radio"]')) {
+        clicked++;
+        log(`[单选] #${qi + 1} → ${texts[domIdx]}`);
+      }
     });
-    return true;
+    return clicked > 0;
   };
 
-  const seleCheckbox = (checkAll) => {
+  const seleCheckbox = ($scope, checkAll) => {
     let hit = false;
-    $('.ant-checkbox-group').each((_, group) => {
+    $scope.find('.ant-checkbox-group').each((_, group) => {
       $(group).find('.ant-checkbox-wrapper').each((__, wrap) => {
         const $wrap = $(wrap);
-        const checked = $wrap.find('.ant-checkbox-checked').length > 0;
+        const input = $wrap.find('input.ant-checkbox-input, input[type="checkbox"]')[0];
+        if (input && input.disabled) return;
+        const checked = input
+          ? Boolean(input.checked)
+          : $wrap.find('.ant-checkbox-checked').length > 0;
         if ((checkAll && !checked) || (!checkAll && checked)) {
-          const input = $wrap.find('input.ant-checkbox-input, input[type="checkbox"]')[0];
-          if (input) input.click();
-          $wrap.trigger('click');
-          hit = true;
+          if (clickControlOnce($wrap, 'input.ant-checkbox-input, input[type="checkbox"]')) {
+            hit = true;
+          }
         }
       });
     });
     return hit;
   };
 
-  const fillComments = () => {
+  const fillComments = ($scope) => {
     const list = config.comments.filter(Boolean);
     if (!list.length) return false;
     let hit = false;
-    $('textarea.ant-input, textarea').each((_, el) => {
+    $scope.find('textarea.ant-input, textarea').each((_, el) => {
       if (el.disabled || el.readOnly) return;
       fillInput(el, list[getRnd(0, list.length - 1)]);
       hit = true;
@@ -202,10 +377,10 @@
     return hit;
   };
 
-  const fillCurrentForm = () => {
-    log(seleRadio() ? '单选已填（好评混搭）' : '无单选');
-    log(seleCheckbox(config.checkbox) ? '多选已处理' : '无多选');
-    log(fillComments() ? '文本已填' : '无文本');
+  const fillCurrentForm = ($scope = getActivePane()) => {
+    log(seleRadio($scope) ? '单选已填（好评混搭）' : '无可用单选');
+    log(seleCheckbox($scope, config.checkbox) ? '多选已处理' : '无多选');
+    log(fillComments($scope) ? '文本已填' : '无可用文本');
   };
 
   const teacherTabs = () =>
@@ -214,20 +389,146 @@
       return text && !/进行中|已结束|未完成|已完成|全部/.test(text);
     });
 
-  const fillAllTeacherTabs = async () => {
+  const waitForTabPaneReady = async ($tab, token = null) => {
+    const controlsId = $tab.attr('aria-controls');
+    const ready = await waitFor(() => {
+      const isSelected =
+        $tab.attr('aria-selected') === 'true' || $tab.hasClass('ant-tabs-tab-active');
+      if (!isSelected) return false;
+      const $pane = controlsId
+        ? $(`#${CSS.escape(controlsId)}`)
+        : $('.ant-tabs-tabpane-active').first();
+      if (!$pane.length) return false;
+      if (
+        $pane.find('.ant-radio-group, .ant-checkbox-group, textarea').length > 0 ||
+        isSubmittedIn($pane) ||
+        findSubmitButtonIn($pane).length > 0
+      ) {
+        return $pane;
+      }
+      return false;
+    }, 10000, 150, token);
+    if (ready) await sleep(config.delayTabSettle);
+    return ready || getActivePane();
+  };
+
+  const submitPane = async ($pane, token = null) => {
+    if (isSubmittedIn($pane)) return 'already';
+    if (token !== null) assertActive(token);
+    await sleep(config.delayAfterFill);
+    if (token !== null) assertActive(token);
+    if (isSubmittedIn($pane)) return 'already';
+
+    const $btn = findSubmitButtonIn($pane);
+    if (!$btn.length) {
+      // 兜底：若提交按钮不在 tabpane 内部（部分模板放在表单外）
+      const $outer = findSubmitButtonIn($('main'));
+      if (!$outer.length) {
+        if (isSubmittedIn($('main'))) return 'already';
+        throw new Error('未找到可点击的提交按钮');
+      }
+      $outer.first().trigger('click');
+    } else {
+      $btn.first().trigger('click');
+    }
+
+    const ok = await waitFor(
+      () => isSubmittedIn($pane) || isSubmittedIn(getActivePane()) || isSubmittedIn($('main')),
+      12000,
+      300,
+      token
+    );
+    if (!ok) throw new Error('提交后未出现「已提交」');
+    return 'submitted';
+  };
+
+  /**
+   * 填充当前课程的所有教师 Tab。
+   * 返回 { tabCount, submittedAny, allAlreadySubmitted }
+   */
+  const fillAndMaybeSubmitAllTeachers = async (shouldSubmit, token = null) => {
+    await waitFor(
+      () =>
+        $('.ant-radio-group').length > 0 ||
+        isSubmittedIn(getActivePane()) ||
+        isSubmittedIn($('main')),
+      12000,
+      250,
+      token
+    );
+
     const $tabs = teacherTabs();
+    const count = $tabs.length || 1;
+    let filledCount = 0;
+    let submittedCount = 0;
+    let alreadyCount = 0;
+
     if ($tabs.length <= 1) {
-      fillCurrentForm();
-      return $tabs.length || 1;
+      const $pane = getActivePane();
+      if (isSubmittedIn($pane)) {
+        alreadyCount = 1;
+        log('当前问卷已提交，跳过填充');
+      } else {
+        fillCurrentForm($pane);
+        filledCount = 1;
+        if (shouldSubmit) {
+          const res = await submitPane($pane, token);
+          if (res === 'submitted') submittedCount++;
+          else alreadyCount++;
+        }
+      }
+      return { tabCount: 1, filledCount, submittedCount, alreadyCount };
     }
+
+    // 多教师：逐个切换并等待对应 pane 就绪
+    const panesNeedingSubmit = [];
     for (let i = 0; i < $tabs.length; i++) {
-      const $tab = $tabs.eq(i);
+      if (token !== null) assertActive(token);
+      const $tab = teacherTabs().eq(i);
+      const label = ($tab.text() || '').trim();
       $tab.trigger('click');
-      await sleep(config.delayTab);
-      log(`教师 Tab: ${$tab.text().trim()}`);
-      fillCurrentForm();
+      const $pane = await waitForTabPaneReady($tab, token);
+      log(`教师 Tab (${i + 1}/${$tabs.length}): ${label}`);
+
+      if (isSubmittedIn($pane)) {
+        alreadyCount++;
+        log(`教师 Tab 已提交，跳过: ${label}`);
+        continue;
+      }
+      fillCurrentForm($pane);
+      filledCount++;
+      if (shouldSubmit) {
+        // 如果每个教师 Tab 内各自有提交按钮，立即提交；否则记录最后统一提交
+        if (findSubmitButtonIn($pane).length > 0) {
+          panesNeedingSubmit.push({ index: i, label });
+        }
+      }
     }
-    return $tabs.length;
+
+    if (shouldSubmit) {
+      if (panesNeedingSubmit.length > 0) {
+        for (const item of panesNeedingSubmit) {
+          if (token !== null) assertActive(token);
+          const $tab = teacherTabs().eq(item.index);
+          $tab.trigger('click');
+          const $pane = await waitForTabPaneReady($tab, token);
+          if (isSubmittedIn($pane)) {
+            alreadyCount++;
+            continue;
+          }
+          const res = await submitPane($pane, token);
+          if (res === 'submitted') submittedCount++;
+          else alreadyCount++;
+        }
+      } else if (filledCount > 0) {
+        // 统一提交按钮在 tabpane 外部
+        const res = await submitPane(getActivePane(), token);
+        if (res === 'submitted') submittedCount++;
+        else alreadyCount++;
+      }
+    }
+
+    return { tabCount: count, filledCount, submittedCount, alreadyCount };
   };
 
   const dismissNoiseModals = () => {
@@ -247,19 +548,6 @@
     });
   };
 
-  const findSubmitButton = () => {
-    const $btns = $(config.reviewSubmitElement).add('button.ant-btn-primary');
-    return $btns.filter((_, el) => {
-      const t = (($(el).text() || '')).replace(/\s+/g, '');
-      return t === '提交' || t.includes('提交');
-    }).filter((_, el) => !el.disabled && !/已提交/.test($(el).text() || ''));
-  };
-
-  const isSubmitted = () => {
-    const t = $('button').map((_, el) => ($(el).text() || '').replace(/\s+/g, '')).get().join('|');
-    return /已提交/.test(t);
-  };
-
   const clickNextCourse = () => {
     const $btn = $('button').filter((_, el) => /下一课程/.test(($(el).text() || '')) && !el.disabled);
     if (!$btn.length) return false;
@@ -267,214 +555,443 @@
     return true;
   };
 
-  const clickEvalSpans = (root = document) =>
-    $(root)
-      .find('span[class*="edit"], td span, button')
-      .filter((_, el) => (($(el).text() || '').trim() === '评价'));
-
-  const waitFor = async (fn, timeout = 15000, step = 300) => {
-    const start = Date.now();
-    while (Date.now() - start < timeout) {
-      const v = fn();
-      if (v) return v;
-      await sleep(step);
+  /** 精准获取列表页中待评价的「评价」入口（兼容 MyCOS 4.9.0 table tbody tr） */
+  const clickEvalSpans = (root = document) => {
+    const $rows = $(root).find('table tbody tr');
+    if ($rows.length) {
+      return $rows
+        .filter((_, tr) => !/已完成|已结束/.test(($(tr).text() || '')))
+        .find('span, button, a')
+        .filter((_, el) => ($(el).text() || '').trim() === '评价');
     }
-    return null;
+    return $(root)
+      .find('span[class*="edit"], td span, button, a')
+      .filter((_, el) => ($(el).text() || '').trim() === '评价');
   };
 
-  const setStatus = (text) => {
-    const $s = $(`#${PANEL_ID} .ujs-status`);
-    if ($s.length) $s.text(text);
-    saveState({ statusText: text });
-    log(text);
+  const isCurrentCourseFullySubmitted = () => {
+    const $pane = getActivePane();
+    return isSubmittedIn($pane) && teacherTabs().length <= 1;
   };
 
-  const submitCurrent = async () => {
-    await sleep(config.delayAfterFill);
-    const $btn = findSubmitButton();
-    if (!$btn.length) {
-      if (isSubmitted()) return true;
-      throw new Error('未找到可点击的提交按钮');
-    }
-    $btn.first().trigger('click');
-    const ok = await waitFor(() => isSubmitted(), 12000, 400);
-    if (!ok) throw new Error('提交后未出现「已提交」');
-    return true;
-  };
-
-  /** 单页：填完全部教师并提交 */
-  const runAnswerOnce = async () => {
+  /** 单页：填完全部教师并提交（URL 级去重，杜绝重复计数） */
+  const runAnswerOnce = async (token = null) => {
     dismissNoiseModals();
-    await waitFor(() => $('.ant-radio-group').length > 0, 10000);
-    const n = await fillAllTeacherTabs();
-    setStatus(`已填 ${n} 个教师，提交中…`);
-    await submitCurrent();
-    const total = bumpDoneCount();
-    saveState({ doneCount: total });
-    setStatus(`提交成功，累计 ${total} 门`);
+    const canonical = stripControlParams(location.href);
+    if (isCurrentCourseFullySubmitted()) {
+      setStatus('本课已提交，跳过');
+      return { skipped: true, submitted: false, canonical };
+    }
+
+    const res = await fillAndMaybeSubmitAllTeachers(true, token);
+    if (res.submittedCount > 0) {
+      const counted = markUrlDoneOnce(canonical);
+      setStatus(`提交成功（${res.tabCount} 教师），累计 ${counted.total} 门`);
+      return { skipped: false, submitted: true, bumped: counted.bumped, canonical };
+    }
+    if (res.alreadyCount > 0 && res.filledCount === 0) {
+      setStatus('本课此前已提交，跳过');
+      return { skipped: true, submitted: false, canonical };
+    }
+    setStatus(`已处理 ${res.tabCount} 教师`);
+    return { skipped: false, submitted: false, canonical };
   };
 
-  /** 全自动：当前答卷 → 下一课程 循环；没有下一课程则回列表 */
-  const runFullAutoAnswerLoop = async () => {
+  /** 串行全自动：当前答卷 → 下一课程 循环 */
+  const runFullAutoAnswerLoop = async (token) => {
+    if (activeLoop) {
+      log('已有任务在运行，忽略重复启动 runFullAutoAnswerLoop');
+      return;
+    }
+    activeLoop = true;
     saveState({ running: true, mode: 'full', stop: false });
-    setStatus('全自动运行中…');
+    setStatus('串行全自动运行中…');
     try {
-      while (loadState().running && !loadState().stop) {
+      while (true) {
+        assertActive(token);
         if (pageKind() !== 'answer') break;
         dismissNoiseModals();
-        if (!isSubmitted()) {
-          await runAnswerOnce();
-        } else {
-          setStatus('本课已提交，准备下一课程…');
-        }
+        await runAnswerOnce(token);
         await sleep(config.delayAfterSubmit);
-        if (loadState().stop) break;
+        assertActive(token);
+
         const hrefBefore = location.href;
         if (!clickNextCourse()) {
           setStatus('没有「下一课程」，返回任务列表…');
           saveState({ running: true, phase: 'after-batch' });
-          // 回课程列表
-          const $back = $('a, button, span').filter((_, el) => /过程评价|任务列表|专项评价|返回/.test(($(el).text() || '').trim()));
+          const $back = $('a, button, span').filter((_, el) =>
+            /任务详情|过程评价|任务列表|专项评价|返回/.test(($(el).text() || '').trim())
+          );
           if ($back.length) $back.first().trigger('click');
           else history.back();
           await sleep(config.delayNav);
           break;
         }
-        await waitFor(() => location.href !== hrefBefore, 10000);
+        const changed = await waitFor(() => location.href !== hrefBefore, 10000, 250, token);
+        if (!changed) break;
         await sleep(config.delayNav);
       }
     } catch (e) {
-      setStatus(`出错：${e.message || e}`);
-      saveState({ running: false, lastError: String(e.message || e) });
-      throw e;
-    }
-  };
-
-  /** 课程详情页：点第一门未评，或并发开多标签 */
-  const runDetailsAuto = async () => {
-    dismissNoiseModals();
-    await waitFor(() => clickEvalSpans().length > 0, 10000);
-    const $evals = clickEvalSpans();
-    if (!$evals.length) {
-      setStatus('课程列表没有「评价」入口');
-      saveState({ running: false });
-      return;
-    }
-
-    const concurrency = Math.max(1, Number(loadState().concurrency || config.concurrency) || 1);
-    if (concurrency <= 1 || typeof GM_openInTab !== 'function') {
-      setStatus(`打开第 1 / ${$evals.length} 门课…`);
-      $evals.first().trigger('click');
-      await waitFor(() => pageKind() === 'answer', 10000);
-      await sleep(config.delayNav);
-      await runFullAutoAnswerLoop();
-      return;
-    }
-
-    // 多标签并发：先串行采集 answer URL，再开多个标签跑全自动
-    setStatus(`采集课程链接用于 ${concurrency} 并发…`);
-    const urls = [];
-    const total = $evals.length;
-    for (let i = 0; i < total; i++) {
-      if (loadState().stop) break;
-      const href0 = location.href;
-      // 重新取，避免 DOM 失效
-      const $now = clickEvalSpans();
-      if (!$now.eq(i).length) break;
-      $now.eq(i).trigger('click');
-      const ok = await waitFor(() => pageKind() === 'answer', 8000);
-      if (ok) {
-        const u = location.href;
-        if (!urls.includes(u)) urls.push(u);
-        setStatus(`已采集 ${urls.length}/${total}`);
-        history.back();
-        await waitFor(() => pageKind() === 'details' || location.href !== u, 8000);
-        await sleep(500);
+      if (e instanceof StopError) {
+        setStatus('已停止');
       } else {
-        if (location.href !== href0) history.back();
-        await sleep(500);
+        setStatus(`出错：${e.message || e}`);
+        saveState({ running: false, lastError: String(e.message || e) });
       }
+    } finally {
+      activeLoop = false;
     }
+  };
 
-    if (!urls.length) {
-      setStatus('未能采集到答卷链接，改单页模式');
-      const $again = clickEvalSpans();
-      if ($again.length) $again.first().trigger('click');
-      await waitFor(() => pageKind() === 'answer', 10000);
-      await runFullAutoAnswerLoop();
-      return;
-    }
+  /** 在 details 页串行采集所有未评课程的 answer URL（加 isCollecting 锁阻断 onRoute 重入） */
+  const collectAnswerUrlsFromDetails = async (token) => {
+    isCollecting = true;
+    const urls = [];
+    try {
+      await waitFor(() => clickEvalSpans().length > 0, 10000, 250, token);
+      const total = clickEvalSpans().length;
+      if (!total) return urls;
 
-    // 分波并发：每波打开 concurrency 个标签，各只交一门
-    saveState({ running: true, mode: 'concurrent', seedUrls: urls, seedIndex: 0 });
-    const waveSize = concurrency;
-    const wave = urls.slice(0, waveSize);
-    setStatus(`并发第1波：打开 ${wave.length} 个标签（共 ${urls.length} 门）`);
-    wave.forEach((u, idx) => {
-      const sep = u.includes('?') ? '&' : '?';
-      const link = u + sep + 'ujs_auto=1';
-      if (idx === 0) {
-        location.href = link;
-      } else if (typeof GM_openInTab === 'function') {
-        GM_openInTab(link, { active: false, setParent: true });
+      for (let i = 0; i < total; i++) {
+        assertActive(token);
+        // 每次回到 details 后重新获取 DOM 引用
+        const onDetails = await waitFor(() => pageKind() === 'details' && clickEvalSpans().length > 0, 8000, 200, token);
+        if (!onDetails) break;
+        const $now = clickEvalSpans();
+        if (!$now.eq(i).length) break;
+
+        const href0 = location.href;
+        $now.eq(i).trigger('click');
+        const entered = await waitFor(() => pageKind() === 'answer', 8000, 200, token);
+        if (entered) {
+          const u = stripControlParams(location.href);
+          if (!urls.includes(u)) urls.push(u);
+          setStatus(`采集中 ${urls.length}/${total}`);
+          history.back();
+          await waitFor(() => pageKind() === 'details', 8000, 200, token);
+          await sleep(config.delayCollectBack);
+        } else {
+          if (location.href !== href0) history.back();
+          await sleep(config.delayCollectBack);
+        }
       }
+    } finally {
+      isCollecting = false;
+    }
+    return urls;
+  };
+
+  /** 协调页：使用 localStorage 共享队列 + GM_openInTab 真正按窗口波次并发 */
+  const runCoordinatorQueue = async (urls, concurrency, token) => {
+    const runId = `r_${Date.now()}_${getRnd(100, 999)}`;
+    const items = {};
+    urls.forEach((u) => {
+      items[u] = { status: 'pending', openedAt: 0, updatedAt: Date.now() };
     });
-    await waitFor(() => pageKind() === 'answer', 10000);
-    // 本页作为 worker 只交当前门
-    if (!isSubmitted()) await runAnswerOnce();
-    setStatus('本波当前页已提交。其余标签独立完成；全部完成后回列表点「全自动」续跑即可');
-    saveState({ running: false, seedIndex: waveSize });
+    const detailsUrl = location.href;
+    saveQueue({
+      runId,
+      active: true,
+      detailsUrl,
+      concurrency,
+      urls,
+      items
+    });
+
+    const openWorkerTab = (canonicalUrl) => {
+      const link = appendHashParams(canonicalUrl, { ujs_auto: '1', ujs_run: runId });
+      try {
+        GM_openInTab(link, { active: false, insert: true, setParent: true });
+        return true;
+      } catch (e) {
+        warn('GM_openInTab 调用失败:', e);
+        return false;
+      }
+    };
+
+    try {
+      while (true) {
+        assertActive(token);
+        const q = loadQueue();
+        if (!q || q.runId !== runId || !q.active) break;
+
+        const now = Date.now();
+        let pending = [];
+        let running = [];
+        let done = 0;
+        let failed = 0;
+        let staleWarned = false;
+
+        q.urls.forEach((u) => {
+          const it = q.items[u] || { status: 'pending' };
+          if (it.status === 'done') {
+            done++;
+          } else if (it.status === 'failed') {
+            failed++;
+          } else if (it.status === 'running' || it.status === 'opening') {
+            const refTime = it.updatedAt || it.openedAt || now;
+            if (now - refTime > config.workerTimeoutMs) {
+              updateQueueItem(runId, u, 'failed', { error: '超时' });
+              failed++;
+            } else {
+              if (it.status === 'opening' && now - (it.openedAt || now) > 15000) {
+                staleWarned = true;
+              }
+              running.push(u);
+            }
+          } else {
+            pending.push(u);
+          }
+        });
+
+        // 补齐并发槽位（逐项写入，避免覆盖 worker 并发更新）
+        const slots = Math.max(0, concurrency - running.length);
+        let openedNow = 0;
+        for (let i = 0; i < Math.min(slots, pending.length); i++) {
+          assertActive(token);
+          const u = pending[i];
+          const ok = openWorkerTab(u);
+          if (!ok) {
+            setStatus('打开新标签失败，自动回退单页串行模式…');
+            const latest = loadQueue();
+            if (latest && latest.runId === runId) {
+              saveQueue(Object.assign({}, latest, { active: false }));
+            }
+            return { fallbackSerial: true };
+          }
+          updateQueueItem(runId, u, 'opening', { openedAt: Date.now() });
+          running.push(u);
+          openedNow++;
+        }
+
+        const left = pending.length - openedNow;
+        let msg = `并发 ${concurrency}：完成 ${done}/${q.urls.length} · 进行中 ${running.length} · 待开 ${left}`;
+        if (failed > 0) msg += ` · 失败 ${failed}`;
+        if (staleWarned) msg += '（有标签未响应，请检查是否被浏览器拦截弹窗）';
+        setStatus(msg);
+
+        if (running.length === 0 && left === 0) {
+          const latest = loadQueue();
+          if (latest && latest.runId === runId) {
+            saveQueue(Object.assign({}, latest, { active: false }));
+          }
+          setStatus(`本批并发完成：成功 ${done}，失败 ${failed}（累计 ${getDoneCount()} 门）`);
+          return { fallbackSerial: false, done, failed };
+        }
+
+        await sleep(config.workerPollMs);
+      }
+      return { fallbackSerial: false, done: 0, failed: 0 };
+    } finally {
+      const q = loadQueue();
+      if (q && q.runId === runId && q.active && isGlobalStopped()) {
+        saveQueue(Object.assign({}, q, { active: false }));
+      }
+    }
   };
 
-  /** 任务主列表：依次点问卷「评价」 */
-  const runMainAuto = async () => {
-    dismissNoiseModals();
-    await waitFor(() => clickEvalSpans().length > 0, 10000);
-    const $evals = clickEvalSpans();
-    if (!$evals.length) {
-      markAllDone();
+  /** 课程详情页入口 */
+  const runDetailsAuto = async (token) => {
+    if (activeLoop) {
+      log('已有任务在运行，忽略重复启动 runDetailsAuto');
       return;
     }
-    setStatus(`进入问卷 1 / ${$evals.length}`);
-    saveState({ running: true, mode: 'full', mainIndex: 0, mainTotal: $evals.length });
-    $evals.first().trigger('click');
-    await waitFor(() => pageKind() === 'details' || pageKind() === 'answer', 10000);
-    await sleep(config.delayNav);
-    if (pageKind() === 'details') await runDetailsAuto();
-    else if (pageKind() === 'answer') await runFullAutoAnswerLoop();
+    activeLoop = true;
+    saveState({ running: true, stop: false });
+    try {
+      dismissNoiseModals();
+      await waitFor(() => clickEvalSpans().length > 0, 10000, 250, token);
+      const $evals = clickEvalSpans();
+      if (!$evals.length) {
+        setStatus('课程列表没有未完成的「评价」入口');
+        saveState({ running: false });
+        return;
+      }
+
+      const concurrency = getSavedConcurrency();
+      if (concurrency <= 1 || typeof GM_openInTab !== 'function') {
+        setStatus(`串行打开第 1 / ${$evals.length} 门课…`);
+        $evals.first().trigger('click');
+        const entered = await waitFor(() => pageKind() === 'answer', 10000, 250, token);
+        if (!entered) {
+          setStatus('未能进入答卷页');
+          saveState({ running: false });
+          return;
+        }
+        await sleep(config.delayNav);
+        activeLoop = false; // 交给 answer 循环接管
+        await runFullAutoAnswerLoop(token);
+        return;
+      }
+
+      // 并发模式：先加锁采集 URL，再留在协调页派发与监控所有波次
+      setStatus(`正在采集课程链接（目标并发 ${concurrency}）…`);
+      const urls = await collectAnswerUrlsFromDetails(token);
+      assertActive(token);
+
+      if (!urls.length) {
+        setStatus('未采到答卷链接，改单页串行模式…');
+        const $again = clickEvalSpans();
+        if ($again.length) {
+          $again.first().trigger('click');
+          await waitFor(() => pageKind() === 'answer', 10000, 250, token);
+          activeLoop = false;
+          await runFullAutoAnswerLoop(token);
+        }
+        return;
+      }
+
+      saveState({ running: true, mode: 'coordinator' });
+      const res = await runCoordinatorQueue(urls, concurrency, token);
+      if (res && res.fallbackSerial) {
+        const $again = clickEvalSpans();
+        if ($again.length) {
+          $again.first().trigger('click');
+          await waitFor(() => pageKind() === 'answer', 10000, 250, token);
+          activeLoop = false;
+          await runFullAutoAnswerLoop(token);
+        }
+        return;
+      }
+      saveState({ running: false, mode: '' });
+    } catch (e) {
+      if (e instanceof StopError) {
+        setStatus('已停止');
+      } else {
+        setStatus(`出错：${e.message || e}`);
+        saveState({ running: false, lastError: String(e.message || e) });
+      }
+    } finally {
+      activeLoop = false;
+      isCollecting = false;
+    }
   };
 
+  /** 任务主列表入口 */
+  const runMainAuto = async (token) => {
+    if (activeLoop) {
+      log('已有任务在运行，忽略重复启动 runMainAuto');
+      return;
+    }
+    activeLoop = true;
+    saveState({ running: true, stop: false });
+    try {
+      dismissNoiseModals();
+      await waitFor(() => clickEvalSpans().length > 0, 10000, 250, token);
+      const $evals = clickEvalSpans();
+      if (!$evals.length) {
+        setStatus('全部问卷已处理完，感谢使用');
+        saveState({ running: false });
+        return;
+      }
+      setStatus(`进入问卷 1 / ${$evals.length}`);
+      $evals.first().trigger('click');
+      const next = await waitFor(
+        () => pageKind() === 'details' || pageKind() === 'answer',
+        10000,
+        250,
+        token
+      );
+      await sleep(config.delayNav);
+      activeLoop = false;
+      if (pageKind() === 'details' && next) await runDetailsAuto(token);
+      else if (pageKind() === 'answer' && next) await runFullAutoAnswerLoop(token);
+    } catch (e) {
+      if (e instanceof StopError) setStatus('已停止');
+      else {
+        setStatus(`出错：${e.message || e}`);
+        saveState({ running: false, lastError: String(e.message || e) });
+      }
+    } finally {
+      activeLoop = false;
+    }
+  };
+
+  /** 并发子标签（worker）：每门课严格执行一次，绝不点「下一课程」 */
+  const runWorkerOnce = async (runId) => {
+    const canonical = stripControlParams(location.href);
+    const workerKey = `${runId || 'none'}::${canonical}`;
+    if (handledWorkerKeys.has(workerKey) || activeLoop) return;
+    handledWorkerKeys.add(workerKey);
+    activeLoop = true;
+
+    const myToken = ++runToken;
+    saveState({ running: true, stop: false, mode: 'worker', workerKey });
+    updateQueueItem(runId, canonical, 'running', { startedAt: Date.now() });
+
+    try {
+      assertActive(myToken);
+      setStatus('并发子任务：填写并提交当前课程…');
+      const res = await runAnswerOnce(myToken);
+      updateQueueItem(runId, canonical, 'done', {
+        finishedAt: Date.now(),
+        submitted: Boolean(res.submitted)
+      });
+      saveState({ running: false });
+      setStatus(res.skipped ? '并发子任务：此前已提交（可关闭）' : '并发子任务完成（可关闭本标签）');
+    } catch (e) {
+      if (e instanceof StopError) {
+        updateQueueItem(runId, canonical, 'failed', { error: '用户停止' });
+        setStatus('并发子任务已停止');
+      } else {
+        updateQueueItem(runId, canonical, 'failed', { error: String(e.message || e) });
+        setStatus(`并发子任务失败：${e.message || e}`);
+      }
+      saveState({ running: false });
+    } finally {
+      activeLoop = false;
+    }
+  };
+
+  // --- Controls ---
   const startFullAuto = async () => {
+    setGlobalStopped(false);
+    const conc = setSavedConcurrency($(`#${PANEL_ID} .ujs-conc`).val() || getSavedConcurrency());
+    const myToken = ++runToken;
     saveState({
       running: true,
       stop: false,
       mode: 'full',
-      doneCount: getDoneCount(),
-      concurrency: Number($(`#${PANEL_ID} .ujs-conc`).val() || config.concurrency)
+      concurrency: conc,
+      phase: ''
     });
     dismissNoiseModals();
     const kind = pageKind();
-    setStatus(`全自动启动（页面: ${kind}）`);
+    setStatus(`启动全自动（页面: ${kind}，并发: ${conc}）`);
     try {
-      if (kind === 'answer') await runFullAutoAnswerLoop();
-      else if (kind === 'details') await runDetailsAuto();
-      else if (kind === 'main') await runMainAuto();
+      if (kind === 'answer') await runFullAutoAnswerLoop(myToken);
+      else if (kind === 'details') await runDetailsAuto(myToken);
+      else if (kind === 'main') await runMainAuto(myToken);
       else {
-        location.href = 'https://ujs.mycospxk.com/index.html#/my-task/main/UnFinished';
-        await sleep(2000);
-        await runMainAuto();
+        location.href = `${location.origin}${location.pathname}${location.search}#/my-task/main/UnFinished`;
       }
     } catch (e) {
-      setStatus(`全自动停止：${e.message || e}`);
+      if (!(e instanceof StopError)) {
+        setStatus(`全自动停止：${e.message || e}`);
+      }
       saveState({ running: false });
     }
   };
 
   const stopFullAuto = () => {
+    runToken++;
+    setGlobalStopped(true);
     saveState({ running: false, stop: true });
-    setStatus('已请求停止');
+    const q = loadQueue();
+    if (q && q.active) saveQueue(Object.assign({}, q, { active: false }));
+    setStatus('已停止（全部标签生效）');
   };
 
+  const resetQueueState = () => {
+    runToken++;
+    setGlobalStopped(false);
+    saveQueue(null);
+    saveState({ running: false, stop: false, phase: '', mode: '' });
+    handledWorkerKeys.clear();
+    setStatus(`状态已重置 · 累计 ${getDoneCount()} 门`);
+  };
+
+  // --- Panel & buttons ---
   const findButtonParent = () => {
     for (const sel of config.buttonParents) {
       const $el = $(sel).first();
@@ -491,8 +1008,8 @@
       `<button type="button" class="ant-btn ant-btn-default ${config.buttonClass}" style="margin-left:8px">一 键 评 教</button>`
     ).on('click', async () => {
       try {
-        await fillAllTeacherTabs();
-        setStatus('仅填充完成（未提交）');
+        const res = await fillAndMaybeSubmitAllTeachers(false, null);
+        setStatus(`仅填充完成（${res.tabCount} 教师，未提交）`);
       } catch (e) {
         setStatus(String(e.message || e));
       }
@@ -501,7 +1018,10 @@
       `<button type="button" class="ant-btn ant-btn-primary ${config.buttonClass}" style="margin-left:8px">评 教 并 提 交</button>`
     ).on('click', async () => {
       try {
-        await runAnswerOnce();
+        setGlobalStopped(false);
+        const myToken = ++runToken;
+        saveState({ stop: false });
+        await runAnswerOnce(myToken);
       } catch (e) {
         setStatus(String(e.message || e));
       }
@@ -512,31 +1032,33 @@
   const ensurePanel = () => {
     if (document.getElementById(PANEL_ID)) return;
     const st = loadState();
+    const conc = getSavedConcurrency();
     const $panel = $(`
-      <div id="${PANEL_ID}" style="position:fixed;right:16px;bottom:16px;z-index:999999;background:#111c;color:#fff;padding:12px 14px;border-radius:10px;font:13px/1.4 sans-serif;min-width:220px;box-shadow:0 8px 24px #0006;backdrop-filter:blur(6px)">
-        <div style="font-weight:700;margin-bottom:6px">UJS 评教 3.3.3</div>
-        <div class="ujs-status" style="margin-bottom:8px;opacity:.9">${st.statusText || `待命 · 已评 ${getDoneCount()} 门 · 好评混搭`}</div>
+      <div id="${PANEL_ID}" style="position:fixed;right:16px;bottom:16px;z-index:999999;background:#111c;color:#fff;padding:12px 14px;border-radius:10px;font:13px/1.4 sans-serif;min-width:240px;max-width:320px;box-shadow:0 8px 24px #0006;backdrop-filter:blur(6px)">
+        <div style="font-weight:700;margin-bottom:6px">UJS 评教 ${VERSION}</div>
+        <div class="ujs-status" style="margin-bottom:8px;opacity:.92;word-break:break-word">${st.statusText || `待命 · 已评 ${getDoneCount()} 门 · 好评混搭`}</div>
         <label style="display:flex;align-items:center;gap:6px;margin-bottom:8px">并发
-          <input class="ujs-conc" type="number" min="1" max="5" value="${st.concurrency || config.concurrency}" style="width:48px;color:#111;border-radius:4px;border:0;padding:2px 4px"/>
+          <input class="ujs-conc" type="number" min="1" max="5" value="${conc}" style="width:48px;color:#111;border-radius:4px;border:0;padding:2px 4px"/>
+          <span style="opacity:.7;font-size:12px">跨标签波次队列</span>
         </label>
         <div style="display:flex;gap:6px;flex-wrap:wrap">
           <button type="button" class="ujs-full" style="flex:1;padding:6px 8px;border:0;border-radius:6px;background:#1677ff;color:#fff;cursor:pointer">全自动</button>
           <button type="button" class="ujs-stop" style="padding:6px 8px;border:0;border-radius:6px;background:#555;color:#fff;cursor:pointer">停止</button>
+          <button type="button" class="ujs-reset" style="padding:6px 8px;border:0;border-radius:6px;background:#333;color:#ddd;cursor:pointer">重置</button>
         </div>
-        <div style="margin-top:8px;opacity:.7;font-size:12px">只选好评/次好评，不全满分</div>
+        <div style="margin-top:8px;opacity:.7;font-size:12px">只选好评/次好评，不全满分 · URL 去重防重复计数</div>
       </div>
     `);
     $panel.find('.ujs-full').on('click', () => startFullAuto());
     $panel.find('.ujs-stop').on('click', () => stopFullAuto());
+    $panel.find('.ujs-reset').on('click', () => resetQueueState());
     $panel.find('.ujs-conc').on('change', function () {
-      const v = Math.min(5, Math.max(1, Number(this.value) || 1));
-      this.value = v;
-      config.concurrency = v;
-      saveState({ concurrency: v });
+      this.value = setSavedConcurrency(this.value);
     });
     $('body').append($panel);
   };
 
+  // --- Bootstrap & routing ---
   const mycosTest = async () => {
     if (/mycospxk\.com/i.test(location.hostname)) return true;
     if ($('a:contains("MyCOS"), [class*="MyCOS"]').length) return true;
@@ -551,16 +1073,20 @@
   };
 
   const watchUrlChange = (onChange) => {
+    const schedule = () => {
+      if (routeTimer) clearTimeout(routeTimer);
+      routeTimer = setTimeout(() => onChange(location.href), 300);
+    };
     const wrap = (fn) =>
       function () {
         const ret = fn.apply(this, arguments);
-        onChange(location.href);
+        schedule();
         return ret;
       };
     history.pushState = wrap(history.pushState);
     history.replaceState = wrap(history.replaceState);
-    window.addEventListener('popstate', () => onChange(location.href));
-    window.addEventListener('hashchange', () => onChange(location.href));
+    window.addEventListener('popstate', schedule);
+    window.addEventListener('hashchange', schedule);
   };
 
   const onRoute = async () => {
@@ -568,68 +1094,62 @@
     ensurePanel();
     addAnswerButtons();
 
-    const st = loadState();
-    const autoParam = /[?&]ujs_auto=1/.test(location.href) || /[?&]ujs_auto=1/.test(location.hash);
+    // 采集链接期间或已有运行中的循环时，严禁重入！
+    if (isCollecting || activeLoop) return;
+    if (isGlobalStopped()) return;
 
-    // 并发子标签：只处理当前这一门，绝不点「下一课程」，避免多标签抢同一队列
-    if (autoParam && pageKind() === 'answer' && !st.workerStarted) {
-      saveState({ workerStarted: true, running: true, mode: 'worker' });
-      setTimeout(async () => {
-        try {
-          setStatus('并发子任务：填写并提交当前课程');
-          if (!isSubmitted()) await runAnswerOnce();
-          setStatus('并发子任务完成');
-          saveState({ running: false, workerStarted: true });
-        } catch (e) {
-          setStatus(`并发子任务失败：${e.message || e}`);
-          saveState({ running: false });
-        }
-      }, 800);
+    const autoParam = getHashQueryParam('ujs_auto');
+    const runId = getHashQueryParam('ujs_run');
+    if (autoParam === '1' && pageKind() === 'answer') {
+      runWorkerOnce(runId);
       return;
     }
 
-    // 全自动跨页续跑
-    if (st.running && !st.stop) {
-      if (pageKind() === 'answer') {
-        setTimeout(() => runFullAutoAnswerLoop(), 600);
-      } else if (pageKind() === 'details' && st.phase === 'after-batch') {
-        // 一门问卷跑完，回主列表找下一问卷
-        setTimeout(async () => {
-          setStatus('本问卷批次结束，检查是否还有未完成…');
-          const $toMain = $('a, button').filter((_, el) => /我的任务|任务列表/.test(($(el).text() || '')));
-          if ($toMain.length) $toMain.first().trigger('click');
-          else location.href = location.pathname + location.search + '#/my-task/main/UnFinished';
-          await sleep(1500);
-          saveState({ phase: '' });
-          const left = clickEvalSpans();
-          if (left.length) {
-            left.first().trigger('click');
-          } else {
-            markAllDone();
-          }
-        }, 800);
-      } else if (pageKind() === 'details') {
-        setTimeout(() => runDetailsAuto(), 600);
-      } else if (pageKind() === 'main') {
-        setTimeout(() => runMainAuto(), 600);
-      }
+    const st = loadState();
+    if (!st.running || st.stop) return;
+
+    const myToken = ++runToken;
+    if (pageKind() === 'answer') {
+      runFullAutoAnswerLoop(myToken);
+    } else if (pageKind() === 'details' && st.phase === 'after-batch') {
+      saveState({ phase: '' });
+      setStatus('本问卷批次结束，检查是否还有未完成…');
+      const $toMain = $('a, button').filter((_, el) => /我的任务|任务列表/.test(($(el).text() || '')));
+      if ($toMain.length) $toMain.first().trigger('click');
+      else location.href = `${location.origin}${location.pathname}${location.search}#/my-task/main/UnFinished`;
+    } else if (pageKind() === 'details') {
+      runDetailsAuto(myToken);
+    } else if (pageKind() === 'main') {
+      runMainAuto(myToken);
     }
   };
 
   $(async () => {
     const ok = await mycosTest();
     if (!ok) return;
-    log('UJS Auto Review 3.3.3 / MyCOS 4.5.x');
+    log(`UJS Auto Review ${VERSION} / MyCOS 4.9.x`);
     ensurePanel();
     addAnswerButtons();
-    const mo = new MutationObserver(() => {
-      dismissNoiseModals();
-      addAnswerButtons();
-      ensurePanel();
+
+    const mo = new MutationObserver((mutations) => {
+      // 忽略脚本自身面板的 DOM 变更，并做 150ms 防抖
+      const onlyPanel = mutations.every((m) => {
+        const panel = document.getElementById(PANEL_ID);
+        return panel && (m.target === panel || panel.contains(m.target));
+      });
+      if (onlyPanel) return;
+      if (observerTimer) return;
+      observerTimer = setTimeout(() => {
+        observerTimer = null;
+        dismissNoiseModals();
+        addAnswerButtons();
+        ensurePanel();
+      }, 150);
     });
     mo.observe(document.documentElement, { childList: true, subtree: true });
+
     watchUrlChange(() => {
-      setTimeout(onRoute, 350);
+      onRoute();
     });
     onRoute();
   });
