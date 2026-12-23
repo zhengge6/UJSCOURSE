@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UJSCOURSE · 江苏大学自动评教
 // @namespace    https://github.com/zhengge6/UJSCOURSE
-// @version      3.3.5
+// @version      3.3.6
 // @author       Zheng
 // @description  江苏大学 MyCOS 评教助手：自动填写、提交与下一课程；好评混搭；可靠跨标签波次并发（防重入/防重复计数）。
 // @license      All Rights Reserved
@@ -22,7 +22,7 @@
 (function ($) {
   'use strict';
 
-  const VERSION = '3.3.5';
+  const VERSION = '3.3.6';
   const PANEL_ID = 'ujs-auto-review-panel';
 
   // Tab-local state
@@ -425,7 +425,36 @@
     return ready || getActivePane();
   };
 
-  const submitPane = async ($pane, token = null) => {
+  const clickEnabledModalConfirm = (pattern) => {
+    let clicked = false;
+    $(config.reviewModalElement).each((_, body) => {
+      const text = ($(body).text() || '');
+      if (!pattern.test(text)) return;
+      const $btn = $(body).find('button').filter((__, b) => {
+        if (b.disabled) return false;
+        const t = ($(b).text() || '').replace(/\s+/g, '');
+        return /^(确定|知道了|关闭|开始|我知道)$/.test(t);
+      });
+      if ($btn.length) {
+        $btn.first()[0].click();
+        clicked = true;
+      }
+    });
+    return clicked;
+  };
+
+  const getActiveTeacherTabIndex = () => {
+    const $tabs = teacherTabs();
+    for (let i = 0; i < $tabs.length; i++) {
+      const el = $tabs[i];
+      if (el.getAttribute('aria-selected') === 'true' || el.classList.contains('ant-tabs-tab-active')) {
+        return i;
+      }
+    }
+    return -1;
+  };
+
+  const submitPane = async ($pane, token = null, expectedTabIndex = -1) => {
     if (isSubmittedIn($pane)) return 'already';
     if (token !== null) assertActive(token);
     await sleep(config.delayAfterFill);
@@ -433,25 +462,47 @@
     if (isSubmittedIn($pane)) return 'already';
 
     const $btn = findSubmitButtonIn($pane);
-    if (!$btn.length) {
-      // 兜底：若提交按钮不在 tabpane 内部（部分模板放在表单外）
+    let targetBtn = null;
+    if ($btn.length) {
+      targetBtn = $btn.first()[0];
+    } else {
       const $outer = findSubmitButtonIn($('main'));
       if (!$outer.length) {
         if (isSubmittedIn($('main'))) return 'already';
         throw new Error('未找到可点击的提交按钮');
       }
-      $outer.first().trigger('click');
-    } else {
-      $btn.first().trigger('click');
+      targetBtn = $outer.first()[0];
     }
+    targetBtn.click();
 
-    const ok = await waitFor(
-      () => isSubmittedIn($pane) || isSubmittedIn(getActivePane()) || isSubmittedIn($('main')),
-      12000,
-      300,
-      token
-    );
-    if (!ok) throw new Error('提交后未出现「已提交」');
+    let sawSuccessModal = false;
+    const ok = await waitFor(() => {
+      // 1) 提交说明倒计时确认框：等到「确定」解除 disabled 后立即点击
+      clickEnabledModalConfirm(/提交说明|确认提交|无法修改/);
+      // 2) 提交成功弹窗：点「确定」（切勿点「下一门课程」导致子标签跑偏）
+      if (clickEnabledModalConfirm(/提交成功|评价成功/)) {
+        sawSuccessModal = true;
+        return 'success-modal';
+      }
+      // 3) 当前 Tab 变成「已提交」
+      if (isSubmittedIn($pane)) return 'submitted-in-pane';
+      // 4) 多教师模式下，MyCOS 4.9.0 提交后可能自动切到下一个教师 Tab
+      if (expectedTabIndex >= 0) {
+        const curIdx = getActiveTeacherTabIndex();
+        if (curIdx >= 0 && curIdx !== expectedTabIndex) return 'auto-advanced';
+      }
+      // 5) 单教师兜底
+      if (teacherTabs().length <= 1 && isSubmittedIn($('main'))) return 'submitted-main';
+      return false;
+    }, 20000, 250, token);
+
+    // 再清一次可能刚弹出的「提交成功」框
+    await sleep(300);
+    if (clickEnabledModalConfirm(/提交成功|评价成功/)) {
+      sawSuccessModal = true;
+      await sleep(250);
+    }
+    if (!ok && !sawSuccessModal) throw new Error('提交后未出现「已提交」');
     return 'submitted';
   };
 
@@ -526,14 +577,14 @@
       }
 
       if (shouldSubmit && findSubmitButtonIn($pane).length > 0) {
-        const res = await submitPane($pane, token);
+        const res = await submitPane($pane, token, i);
         if (res === 'submitted') {
           submittedCount++;
           log(`教师 Tab 提交成功: ${label}`);
         } else {
           alreadyCount++;
         }
-        await sleep(300);
+        await sleep(350);
       }
     }
 
@@ -553,13 +604,19 @@
   const dismissNoiseModals = () => {
     $(config.reviewModalElement).each((_, body) => {
       const text = ($(body).text() || '');
+      // 提交说明倒计时确认框与提交成功弹窗统一由 submitPane() 精准处理，
+      // 防止 MutationObserver 在倒计时期间误点取消或关闭按钮
+      if (/提交说明|确认提交|无法修改|提交成功|评价成功/.test(text)) return;
       if (!/须知|说明|提示|知道了|开始评价|微信公众号|关注/.test(text)) return;
-      const $btn = $(body).find('button.ant-btn-primary, button').filter((__, b) => {
-        const t = ($(b).text() || '') + ($(b).attr('aria-label') || '');
-        return /知道了|确定|关闭|Close|开始|我知道/.test(t) || $(b).hasClass('ant-modal-close');
+      const $btn = $(body).find('button').filter((__, b) => {
+        if (b.disabled) return false;
+        const t = ($(b).text() || '').replace(/\s+/g, '');
+        const aria = ($(b).attr('aria-label') || '').replace(/\s+/g, '');
+        if (/下一门|下一课|取消/.test(t)) return false;
+        return /^(知道了|确定|关闭|开始|我知道|Close)$/.test(t) || /Close/.test(aria) || $(b).hasClass('ant-modal-close');
       });
-      if ($btn.length) $btn.first().trigger('click');
-      else $(body).closest('.ant-modal-wrap').find('.ant-modal-close').trigger('click');
+      if ($btn.length) $btn.first()[0].click();
+      else if (/微信公众号|关注/.test(text)) $(body).closest('.ant-modal-wrap').find('.ant-modal-close').trigger('click');
     });
     $('.ant-modal-close').each((_, el) => {
       const wrap = $(el).closest('.ant-modal-wrap');
@@ -1020,7 +1077,10 @@
   };
 
   const addAnswerButtons = () => {
-    if (pageKind() !== 'answer') return;
+    if (pageKind() !== 'answer') {
+      $(`button.${config.buttonClass}`).remove();
+      return;
+    }
     if ($(`button.${config.buttonClass}`).length) return;
     const $parent = findButtonParent();
     const $fill = $(

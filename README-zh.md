@@ -8,7 +8,7 @@
 
 电脑端油猴 / 脚本猫 · 全自动下一课 · 多教师 Tab · 好评混搭 · 免差评
 
-[![Version](https://img.shields.io/badge/version-3.3.5-0ea5e9?style=flat-square)](./auto.user.js)
+[![Version](https://img.shields.io/badge/version-3.3.6-0ea5e9?style=flat-square)](./auto.user.js)
 [![Platform](https://img.shields.io/badge/platform-仅电脑端-111827?style=flat-square)](#入口教程)
 [![Target](https://img.shields.io/badge/target-MyCOS%204.5.x-8b5cf6?style=flat-square)](https://ujs.mycospxk.com/)
 [![GitHub stars](https://img.shields.io/github/stars/zhengge6/UJSCOURSE?style=flat-square)](https://github.com/zhengge6/UJSCOURSE/stargazers)
@@ -33,7 +33,7 @@
 | 学校 | 江苏大学 Jiangsu University（UJS） |
 | 平台 | MyCOS / 麦可思 · `ujs.mycospxk.com` · 综合门户「教学质量管理平台」 |
 | 形态 | 浏览器用户脚本 `auto.user.js`（可读源码，适合脚本猫上架） |
-| 版本 | **v3.3.5** |
+| 版本 | **v3.3.6** |
 | 仓库 | https://github.com/zhengge6/UJSCOURSE |
 
 > 本项目与江苏大学、麦可思 / MyCOS **无隶属或官方背书关系**，仅供本人学习测试与自用。
@@ -162,7 +162,7 @@ UJSCOURSE/
 ├── LICENSE
 ├── logo.png
 ├── auto.src.js             # 可读开发源码
-├── auto.user.js            # 发布 / 脚本猫安装（v3.3.5）
+├── auto.user.js            # 发布 / 脚本猫安装（v3.3.6）
 ├── tools/sync-release.mjs  # npm run sync
 └── server/                 # 旧激活服务，脚本已不再调用
 ```
@@ -171,6 +171,7 @@ UJSCOURSE/
 
 | 版本 | 说明 |
 |---|---|
+| **3.3.6** | 适配 MyCOS 4.9.0 提交倒计时确认框（`确定(3s)`）、「提交成功」弹窗（点「确定」不误点「下一门课程」）及提交后自动切教师 Tab；离开答卷页自动清理残留按钮 |
 | **3.3.5** | 修复 MyCOS 4.9.0 切教师 Tab 导致未提交表单被卸载清空（报「题目为必答题」）的问题：改为每填完一个教师 Tab 立刻提交后再切下一个，并增加 pane 索引等待与未选中单选补点 |
 | **3.3.4** | 修复多标签并发失效与 SPA 路由重入、支持跨标签滚动波次队列、URL 去重防重复计数、优化多教师 Tab 切换等待、修复复选框双击反转并适配 MyCOS 4.9.0 |
 | **3.3.3** | 去掉使用前确认弹窗和试用激活，打开即可评教 |
